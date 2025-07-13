@@ -1,0 +1,193 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: propermcp-hpa
+  namespace: propermcp
+  labels:
+    app.kubernetes.io/name: propermcp
+    app.kubernetes.io/component: hpa
+    app.kubernetes.io/part-of: propermcp
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: propermcp-app
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+  - type: Pods
+    pods:
+      metric:
+        name: http_requests_per_second
+      target:
+        type: AverageValue
+        averageValue: "100"
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+      - type: Percent
+        value: 50
+        periodSeconds: 60
+      - type: Pods
+        value: 2
+        periodSeconds: 60
+      selectPolicy: Min
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+      - type: Percent
+        value: 100
+        periodSeconds: 60
+      - type: Pods
+        value: 4
+        periodSeconds: 60
+      selectPolicy: Max
+---
+apiVersion: autoscaling/v2
+kind: VerticalPodAutoscaler
+metadata:
+  name: propermcp-vpa
+  namespace: propermcp
+  labels:
+    app.kubernetes.io/name: propermcp
+    app.kubernetes.io/component: vpa
+    app.kubernetes.io/part-of: propermcp
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: propermcp-app
+  updatePolicy:
+    updateMode: "Auto"
+  resourcePolicy:
+    containerPolicies:
+    - containerName: propermcp
+      minAllowed:
+        cpu: 100m
+        memory: 128Mi
+      maxAllowed:
+        cpu: 1000m
+        memory: 1Gi
+      controlledResources: ["cpu", "memory"]
+      controlledValues: RequestsAndLimits
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: propermcp-metrics
+  namespace: propermcp
+  labels:
+    app.kubernetes.io/name: propermcp
+    app.kubernetes.io/component: monitoring
+    app.kubernetes.io/part-of: propermcp
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: propermcp
+      app.kubernetes.io/component: application
+  endpoints:
+  - port: metrics
+    interval: 30s
+    path: /metrics
+    scheme: http
+    scrapeTimeout: 10s
+    honorLabels: true
+    metricRelabelings:
+    - sourceLabels: [__name__]
+      regex: 'go_.*'
+      action: drop
+    - sourceLabels: [__name__]
+      regex: 'promhttp_.*'
+      action: drop
+  namespaceSelector:
+    matchNames:
+    - propermcp
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: propermcp-alerts
+  namespace: propermcp
+  labels:
+    app.kubernetes.io/name: propermcp
+    app.kubernetes.io/component: monitoring
+    app.kubernetes.io/part-of: propermcp
+spec:
+  groups:
+  - name: propermcp.rules
+    rules:
+    - alert: ProperMCPHighErrorRate
+      expr: rate(mcp_tool_invocations_total{status="error"}[5m]) / rate(mcp_tool_invocations_total[5m]) > 0.1
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "ProperMCP high error rate"
+        description: "ProperMCP error rate is {{ $value | humanizePercentage }} for the last 5 minutes"
+    
+    - alert: ProperMCPHighLatency
+      expr: histogram_quantile(0.95, rate(mcp_tool_duration_seconds_bucket[5m])) > 1
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "ProperMCP high latency"
+        description: "ProperMCP 95th percentile latency is {{ $value }}s for the last 5 minutes"
+    
+    - alert: ProperMCPPodCrashLooping
+      expr: rate(kube_pod_container_status_restarts_total{namespace="propermcp"}[15m]) > 0
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "ProperMCP pod crash looping"
+        description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is crash looping"
+    
+    - alert: ProperMCPHighMemoryUsage
+      expr: container_memory_usage_bytes{namespace="propermcp",container="propermcp"} / container_spec_memory_limit_bytes > 0.9
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "ProperMCP high memory usage"
+        description: "ProperMCP memory usage is {{ $value | humanizePercentage }} of limit"
+    
+    - alert: ProperMCPHighCPUUsage
+      expr: rate(container_cpu_usage_seconds_total{namespace="propermcp",container="propermcp"}[5m]) / container_spec_cpu_quota * container_spec_cpu_period > 0.9
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "ProperMCP high CPU usage"
+        description: "ProperMCP CPU usage is {{ $value | humanizePercentage }} of limit"
+    
+    - alert: ProperMCPDatabaseConnectionFailed
+      expr: up{job="postgres"} == 0
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: "ProperMCP database connection failed"
+        description: "ProperMCP cannot connect to PostgreSQL database"
+    
+    - alert: ProperMCPRedisConnectionFailed
+      expr: up{job="redis"} == 0
+      for: 1m
+      labels:
+        severity: warning
+      annotations:
+        summary: "ProperMCP Redis connection failed"
+        description: "ProperMCP cannot connect to Redis cache"
